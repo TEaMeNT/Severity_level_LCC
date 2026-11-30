@@ -130,13 +130,12 @@ python runner.py --subclass B --runs 50 --timestep 0.01
 # 4. Кампания Controllability C (парная кампания с активным парированием заноса):
 python runner.py --runs 400 --mode equal --driver-post-shock active --timestep 0.01 --seed 42 --output results/lcc_hara_active.csv --clear
 
-# 5. Запуск с отображением визуального окна CARLA для отладки:
-python runner.py --subclass A --runs 2 --timestep 0.01 --render
-
-# 6. Выборочный реплей конкретных прогонов финальной кампании (--run-ids, быстрая перемотка PRNG):
-python runner.py --runs 400 --mode equal --seed 42 --run-ids 220 --driver-post-shock passive --render --output scratch/replay_220.csv --clear
+# 5. Выборочный реплей конкретных прогонов финальной кампании (--run-ids, быстрая перемотка PRNG):
+python runner.py --runs 400 --mode equal --seed 42 --run-ids 220 --driver-post-shock passive --output scratch/replay_220.csv --clear
 python runner.py --runs 400 --mode equal --seed 42 --run-ids 35,49,220,256,289,303 --driver-post-shock active --output scratch/replay_subset.csv --clear
 ```
+
+> Визуализация прогонов отображается напрямую в окне `CarlaUE4.exe` через камеру спектатора (автоматически следует за `Ego`), без открытия отдельного окна Pygame. По завершении кампании CARLA автоматически ставится на паузу (`synchronous_mode = True`, стоп-кадр последнего прогона) для снижения нагрузки GPU/CPU; для полного выключения процесса `CarlaUE4.exe` после длинной кампании добавьте флаг `--shutdown-carla`.
 
 ### 5. Статистический анализ и генерация отчетов (`analyze_results.py`)
 После завершения симуляций выполните расчет классов тяжести по правилу `> 10%` и управляемости `C` (ISO 26262-3 / SAE J2980:2023):
@@ -170,7 +169,7 @@ python -m pytest -v
 | **`--map-dir`** | `str` (путь к папке) | `maps/assets` | Пользовательский путь к папке с картой OpenDRIVE `map_ditch.xodr` (`DEFAULT_MAPS_DIR = maps/assets`). |
 | **`--log-frames`** | флаг | `False` | **Покадровое логирование (`61` колонка):** сохраняет телеметрию `Ego` и `Target` каждого прогона в `results/frame_logs/` (с контролем квоты `1 ГБ` и резерва диска `1.5 ГБ`). |
 | **`--clear`** | флаг | `False` | **Очистка файла результатов:** создает новый чистый CSV с записью заголовков 25 колонок. |
-| **`--render`** | флаг | `False` | **Окно визуализации:** включает графический рендеринг Unreal Engine. По умолчанию выключен (headless) для максимальной скорости симуляции. |
+| **`--shutdown-carla`** | флаг | `False` | **Автовыключение сервера CARLA:** после успешного завершения кампании закрывает `CarlaUE4.exe` / `CarlaUE4-Win64-Shipping.exe` (для ночных прогонов). Без флага CARLA ставится на паузу в `synchronous_mode = True` с сохранением стоп-кадра (~19 Вт GPU). |
 
 ### 2. Параметры модуля аналитики (`analyze_results.py`)
 

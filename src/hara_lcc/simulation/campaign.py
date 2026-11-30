@@ -8,6 +8,7 @@ import argparse
 import csv
 import os
 import random
+import subprocess
 import sys
 import time
 
@@ -261,7 +262,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         '--log-frames', action='store_true',
         help="Записывать подробную покадровую телеметрию обоих автомобилей для каждого прогона в отдельный файл.",
     )
-    parser.add_argument('--render', action='store_true', help="Enable Carla rendering window")
     parser.add_argument(
         '--timestep', type=float, default=DEFAULT_TIMESTEP_SEC,
         help="Simulation timestep dt in seconds (default: 0.01, recommended: 0.005 - 0.025)",
@@ -274,7 +274,78 @@ def build_arg_parser() -> argparse.ArgumentParser:
         '--run-ids', nargs='+', default=None,
         help="Replay only specific 1-based run IDs from the campaign plan via exact PRNG fast-forward (e.g. '113', '24,49,113', '113-116')",
     )
+    parser.add_argument(
+        '--shutdown-carla', action='store_true',
+        help="Полностью выключить сервер CARLA (CarlaUE4) после успешного завершения кампании (по умолчанию CARLA ставится на паузу в synchronous_mode=True).",
+    )
     return parser
+
+
+def pause_world_synchronous(world, timestep: float):
+    """
+    Перевод CARLA в режим паузы (synchronous_mode=True, no_rendering_mode=False)
+    после завершения кампании для снижения нагрузки GPU/CPU при сохранении стоп-кадра.
+    """
+    settings = world.get_settings()
+    settings.synchronous_mode = True
+    settings.fixed_delta_seconds = float(timestep)
+    settings.no_rendering_mode = False
+    world.apply_settings(settings)
+    return settings
+
+
+def shutdown_carla_server(graceful_wait_sec: float = 2.0) -> bool:
+    """
+    Завершение процессов сервера CARLA (`CarlaUE4.exe` и `CarlaUE4-Win64-Shipping.exe`)
+    после успешного завершения кампании (--shutdown-carla).
+    Сначала отправляет мягкий запрос на закрытие, затем при необходимости завершает принудительно.
+    Возвращает True, если хотя бы один процесс CARLA был найден и завершён.
+    """
+    terminated_any = False
+    if sys.platform == 'win32':
+        image_names = ('CarlaUE4-Win64-Shipping.exe', 'CarlaUE4.exe')
+        for img in image_names:
+            proc = subprocess.run(
+                ['taskkill', '/IM', img],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+            if proc.returncode == 0:
+                terminated_any = True
+
+        if graceful_wait_sec > 0:
+            time.sleep(graceful_wait_sec)
+
+        for img in image_names:
+            check_proc = subprocess.run(
+                ['tasklist', '/FI', f'IMAGENAME eq {img}', '/NH'],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+            if img.lower() in (check_proc.stdout or '').lower():
+                force_proc = subprocess.run(
+                    ['taskkill', '/F', '/T', '/IM', img],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=10,
+                )
+                if force_proc.returncode == 0:
+                    terminated_any = True
+    else:
+        proc = subprocess.run(
+            ['pkill', '-TERM', '-f', 'CarlaUE4'],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        terminated_any = proc.returncode == 0
+    return terminated_any
 
 
 def run_campaign(args: argparse.Namespace):
@@ -322,12 +393,8 @@ def run_campaign(args: argparse.Namespace):
         client.set_timeout(20.0)
         world = client.get_world()
         print(f"  [OK] Успешное подключение к CARLA. Текущая карта: {world.get_map().name}")
-
-        # Настройка PhysX substepping в CARLA для стабильной контактной динамики
-        configure_world_physx(world, args.timestep)
-        print(f"  [OK] Режим PhysX substepping включен (dt={args.timestep}c, max_substep_dt=0.01c, max_substeps=10).")
     except Exception as e:
-        print(f"  [ОШИБКА] Не удалось подключиться к CARLA / настроить PhysX: {e}")
+        print(f"  [ОШИБКА] Не удалось подключиться к CARLA: {e}")
         sys.exit(1)
 
     # Разрешение путей к карте OpenDRIVE
@@ -338,203 +405,239 @@ def run_campaign(args: argparse.Namespace):
     # 2. Инициализация CarlaSimulator Scenic
     print(f"\n[2/4] Инициализация CarlaSimulator с картой '{CARLA_MAP_NAME}'...")
     try:
-        target_carla_map = None if CARLA_MAP_NAME in world.get_map().name else CARLA_MAP_NAME
         simulator = CarlaSimulator(
-            carla_map=target_carla_map,
+            carla_map=CARLA_MAP_NAME,
             map_path=map_xodr_path,
             timestep=args.timestep,
-            render=args.render,
+            render=False,
         )
         print("  [OK] CarlaSimulator успешно инициализирован.")
     except Exception as e:
         print(f"  [ОШИБКА] Сбой инициализации CarlaSimulator: {e}")
         sys.exit(1)
 
-    # 3. Компиляция сценариев Scenic для обоих подклассов с актуальным путем к map и timestep
-    print(f"\n[3/4] Компиляция Scenic сценария ({SCENIC_PATH})...")
-    scenarios = {}
+    campaign_completed = False
     try:
-        scenarios[SUBCLASS_A] = scenic.scenarioFromFile(
-            SCENIC_PATH,
-            params={'subclass': SUBCLASS_A, 'map': map_xodr_path, 'timestep': args.timestep},
-        )
-        scenarios[SUBCLASS_B] = scenic.scenarioFromFile(
-            SCENIC_PATH,
-            params={'subclass': SUBCLASS_B, 'map': map_xodr_path, 'timestep': args.timestep},
-        )
-        print("  [OK] Сценарии для Подкласса А (Ограждение) и Подкласса B (Кювет) скомпилированы.")
-    except Exception as e:
-        print(f"  [ОШИБКА] Сбой компиляции Scenic: {e}")
-        sys.exit(1)
+        # Обновление ссылки на мир после load_world() внутри CarlaSimulator и настройка PhysX substepping
+        world = simulator.world
+        configure_world_physx(world, args.timestep)
+        print(f"  [OK] Режим PhysX substepping включен (dt={args.timestep}c, max_substep_dt=0.01c, max_substeps=10).")
 
-    # 4. Формирование плана кампании и опционального фильтра выборочного реплея (--run-ids)
-    campaign_plan = build_campaign_plan(args.subclass, args.mode, args.runs)
-    try:
-        selected_run_ids = parse_run_ids(getattr(args, 'run_ids', None), total_runs=len(campaign_plan))
-    except ValueError as e:
-        print(f"  [ОШИБКА] {e}")
-        sys.exit(1)
-
-    if selected_run_ids is not None:
-        sorted_ids = sorted(selected_run_ids)
-        max_target_run = sorted_ids[-1]
-        print(
-            f"\n[4/4] Выборочный реплей по плану из {len(campaign_plan)} прогонов: "
-            f"run_ids={sorted_ids} (быстрая перемотка PRNG для пропущенных прогонов)"
-        )
-    else:
-        max_target_run = len(campaign_plan)
-        print(
-            f"\n[4/4] Запуск кампании: всего {len(campaign_plan)} прогонов "
-            f"({campaign_plan.count(SUBCLASS_A)} Подкласс А, {campaign_plan.count(SUBCLASS_B)} Подкласс B)"
-        )
-
-    # Подготовка выходного CSV-файла со строгой 25-колоночной схемой
-    if args.clear and os.path.isfile(output_csv_path):
+        # 3. Компиляция сценариев Scenic для обоих подклассов с актуальным путем к map и timestep
+        print(f"\n[3/4] Компиляция Scenic сценария ({SCENIC_PATH})...")
+        scenarios = {}
         try:
-            os.remove(output_csv_path)
-        except Exception:
-            pass
-
-    file_exists = os.path.isfile(output_csv_path)
-
-    # Проверка совместимости колонок в существующем файле
-    if file_exists and not args.clear:
-        try:
-            with open(output_csv_path, 'r', encoding='utf-8-sig') as f_check:
-                header_line = f_check.readline()
-                if 'ditch_mechanism' not in header_line or 'sev_side' not in header_line:
-                    backup_csv = output_csv_path + ".legacy_backup.csv"
-                    os.replace(output_csv_path, backup_csv)
-                    print(f"  [ИНФО] Старый CSV сохранен в резервную копию: {backup_csv}")
-                    file_exists = False
-        except Exception:
-            pass
-
-    # Подготовка папки для покадровых логов и проверка дискового пространства
-    log_frames_enabled = bool(args.log_frames)
-    if log_frames_enabled:
-        log_frames_enabled = prepare_frame_logs_dir(FRAME_LOGS_DIR, RESULTS_DIR, clear=args.clear)
-
-    with open(output_csv_path, mode='w' if args.clear or not file_exists else 'a', newline='', encoding='utf-8-sig') as csv_file:
-        writer = csv.DictWriter(csv_file, fieldnames=CSV_FIELDNAMES)
-        if not file_exists or args.clear:
-            writer.writeheader()
-
-        # ----------------------------------------------------------------------
-        # Цикл прогонов HARA кампании
-        # ----------------------------------------------------------------------
-        for run_idx, subclass in enumerate(campaign_plan, start=1):
-            if run_idx > max_target_run:
-                break
-
-            scenario = scenarios[subclass]
-            if selected_run_ids is not None and run_idx not in selected_run_ids:
-                fast_forward_skipped_run(scenario)
-                continue
-
-            scene, _ = scenario.generate()
-            target_mass = float(scene.params.get('target_mass_kg', TARGET_MASS_DEFAULT))
-
-            subclass_label = "Подкласс А (Ограждение)" if subclass == SUBCLASS_A else "Подкласс B (Кювет)"
-            print("\n" + "=" * 80)
-            print(f" ПРОГОН [{run_idx}/{len(campaign_plan)}] -> {subclass_label}")
-            print(f" Режим водителя после реакции: {args.driver_post_shock} | Масса Target (Scenic): {target_mass:.1f} кг")
-            print("=" * 80)
-
-            manager = AutopilotManager(
-                client,
-                world,
-                subclass=subclass,
-                driver_post_shock=args.driver_post_shock,
-                dt=args.timestep,
-                log_frames=log_frames_enabled,
-                target_mass=target_mass,
+            scenarios[SUBCLASS_A] = scenic.scenarioFromFile(
+                SCENIC_PATH,
+                params={'subclass': SUBCLASS_A, 'map': map_xodr_path, 'timestep': args.timestep},
             )
-            manager.start()
+            scenarios[SUBCLASS_B] = scenic.scenarioFromFile(
+                SCENIC_PATH,
+                params={'subclass': SUBCLASS_B, 'map': map_xodr_path, 'timestep': args.timestep},
+            )
+            print("  [OK] Сценарии для Подкласса А (Ограждение) и Подкласса B (Кювет) скомпилированы.")
+        except Exception as e:
+            print(f"  [ОШИБКА] Сбой компиляции Scenic: {e}")
+            sys.exit(1)
 
-            spawn_error_msg = None
+        # 4. Формирование плана кампании и опционального фильтра выборочного реплея (--run-ids)
+        campaign_plan = build_campaign_plan(args.subclass, args.mode, args.runs)
+        try:
+            selected_run_ids = parse_run_ids(getattr(args, 'run_ids', None), total_runs=len(campaign_plan))
+        except ValueError as e:
+            print(f"  [ОШИБКА] {e}")
+            sys.exit(1)
+
+        if selected_run_ids is not None:
+            sorted_ids = sorted(selected_run_ids)
+            max_target_run = sorted_ids[-1]
+            print(
+                f"\n[4/4] Выборочный реплей по плану из {len(campaign_plan)} прогонов: "
+                f"run_ids={sorted_ids} (быстрая перемотка PRNG для пропущенных прогонов)"
+            )
+        else:
+            max_target_run = len(campaign_plan)
+            print(
+                f"\n[4/4] Запуск кампании: всего {len(campaign_plan)} прогонов "
+                f"({campaign_plan.count(SUBCLASS_A)} Подкласс А, {campaign_plan.count(SUBCLASS_B)} Подкласс B)"
+            )
+
+        # Подготовка выходного CSV-файла со строгой 25-колоночной схемой
+        if args.clear and os.path.isfile(output_csv_path):
             try:
-                max_steps = int(round(SIMULATION_HORIZON_SEC / args.timestep))
-                simulator.simulate(scene, maxSteps=max_steps)
-            except Exception as e:
-                err_str = str(e).strip()
-                exc_name = type(e).__name__
-                if "Unable to spawn" in err_str or "SimulationCreationError" in exc_name or not manager.configured:
-                    spawn_error_msg = err_str if "SimulationCreationError" in err_str else f"{exc_name}: {err_str}"
-                print(f"[ПРЕДУПРЕЖДЕНИЕ] Симуляция завершена или прервана: {e}")
-            finally:
-                manager.stop()
-                time.sleep(0.3)
+                os.remove(output_csv_path)
+            except Exception:
+                pass
 
-                row_data, severity, outcome, sev_ditch_val, ditch_tuple = build_csv_row(
-                    run_idx=run_idx,
+        file_exists = os.path.isfile(output_csv_path)
+
+        # Проверка совместимости колонок в существующем файле
+        if file_exists and not args.clear:
+            try:
+                with open(output_csv_path, 'r', encoding='utf-8-sig') as f_check:
+                    header_line = f_check.readline()
+                    if 'ditch_mechanism' not in header_line or 'sev_side' not in header_line:
+                        backup_csv = output_csv_path + ".legacy_backup.csv"
+                        os.replace(output_csv_path, backup_csv)
+                        print(f"  [ИНФО] Старый CSV сохранен в резервную копию: {backup_csv}")
+                        file_exists = False
+            except Exception:
+                pass
+
+        # Подготовка папки для покадровых логов и проверка дискового пространства
+        log_frames_enabled = bool(args.log_frames)
+        if log_frames_enabled:
+            log_frames_enabled = prepare_frame_logs_dir(FRAME_LOGS_DIR, RESULTS_DIR, clear=args.clear)
+
+        with open(output_csv_path, mode='w' if args.clear or not file_exists else 'a', newline='', encoding='utf-8-sig') as csv_file:
+            writer = csv.DictWriter(csv_file, fieldnames=CSV_FIELDNAMES)
+            if not file_exists or args.clear:
+                writer.writeheader()
+
+            # ------------------------------------------------------------------
+            # Цикл прогонов HARA кампании
+            # ------------------------------------------------------------------
+            for run_idx, subclass in enumerate(campaign_plan, start=1):
+                if run_idx > max_target_run:
+                    break
+
+                scenario = scenarios[subclass]
+                if selected_run_ids is not None and run_idx not in selected_run_ids:
+                    fast_forward_skipped_run(scenario)
+                    continue
+
+                scene, _ = scenario.generate()
+                target_mass = float(scene.params.get('target_mass_kg', TARGET_MASS_DEFAULT))
+
+                subclass_label = "Подкласс А (Ограждение)" if subclass == SUBCLASS_A else "Подкласс B (Кювет)"
+                print("\n" + "=" * 80)
+                print(f" ПРОГОН [{run_idx}/{len(campaign_plan)}] -> {subclass_label}")
+                print(f" Режим водителя после реакции: {args.driver_post_shock} | Масса Target (Scenic): {target_mass:.1f} кг")
+                print("=" * 80)
+
+                manager = AutopilotManager(
+                    client,
+                    world,
                     subclass=subclass,
-                    manager=manager,
-                    spawn_error_msg=spawn_error_msg,
+                    driver_post_shock=args.driver_post_shock,
+                    dt=args.timestep,
+                    log_frames=log_frames_enabled,
+                    target_mass=target_mass,
                 )
-                has_side_hit = bool(row_data['side_collision'])
-                has_barrier_hit = bool(row_data['barrier_collision'])
-                barrier_actor = row_data['barrier_collision_actor']
-                (_, ditch_actor, dep_speed, _, _, _, sideslip, _, mechanism) = ditch_tuple
+                manager.start()
 
-                writer.writerow(row_data)
-                csv_file.flush()
+                spawn_error_msg = None
+                try:
+                    max_steps = int(round(SIMULATION_HORIZON_SEC / args.timestep))
+                    simulator.simulate(scene, maxSteps=max_steps)
+                except Exception as e:
+                    err_str = str(e).strip()
+                    exc_name = type(e).__name__
+                    if "Unable to spawn" in err_str or "SimulationCreationError" in exc_name or not manager.configured:
+                        spawn_error_msg = err_str if "SimulationCreationError" in err_str else f"{exc_name}: {err_str}"
+                    print(f"[ПРЕДУПРЕЖДЕНИЕ] Симуляция завершена или прервана: {e}")
+                finally:
+                    manager.stop()
+                    time.sleep(0.3)
 
-                if log_frames_enabled and manager.frame_buffer:
-                    log_filename = os.path.join(FRAME_LOGS_DIR, f"run_{run_idx:04d}_{subclass}.csv")
-                    write_frame_log(manager.frame_buffer, log_filename)
-                    log_frames_enabled = enforce_frame_log_quota(FRAME_LOGS_DIR, RESULTS_DIR, log_filename)
-
-                print("\n" + "-" * 80)
-                print(f"ИТОГ ПРОГОНА [{run_idx}]:")
-                print(f"  * Подкласс: {subclass}")
-                print(f"  * Масса Target (Scenic): {target_mass:.1f} кг")
-                print(f"  * Режим водителя после реакции: {manager.driver_post_shock}")
-                print(f"  * Время реакции водителя: {manager.shock_duration_sec:.3f} с ({manager.shock_duration_ticks} тиков)")
-                print(
-                    f"  * Удар ТС-ТС: {has_side_hit} "
-                    + (
-                        f"(Delta-V Ego: {manager.delta_v_ego:.2f} м/с, Target: {manager.delta_v_target:.2f} м/с, S_side: S{manager.sev_side_val})"
-                        if has_side_hit
-                        else ""
+                    row_data, severity, outcome, sev_ditch_val, ditch_tuple = build_csv_row(
+                        run_idx=run_idx,
+                        subclass=subclass,
+                        manager=manager,
+                        spawn_error_msg=spawn_error_msg,
                     )
-                )
-                if subclass == SUBCLASS_A:
+                    has_side_hit = bool(row_data['side_collision'])
+                    has_barrier_hit = bool(row_data['barrier_collision'])
+                    barrier_actor = row_data['barrier_collision_actor']
+                    (_, ditch_actor, dep_speed, _, _, _, sideslip, _, mechanism) = ditch_tuple
+
+                    writer.writerow(row_data)
+                    csv_file.flush()
+
+                    if log_frames_enabled and manager.frame_buffer:
+                        log_filename = os.path.join(FRAME_LOGS_DIR, f"run_{run_idx:04d}_{subclass}.csv")
+                        write_frame_log(manager.frame_buffer, log_filename)
+                        log_frames_enabled = enforce_frame_log_quota(FRAME_LOGS_DIR, RESULTS_DIR, log_filename)
+
+                    print("\n" + "-" * 80)
+                    print(f"ИТОГ ПРОГОНА [{run_idx}]:")
+                    print(f"  * Подкласс: {subclass}")
+                    print(f"  * Масса Target (Scenic): {target_mass:.1f} кг")
+                    print(f"  * Режим водителя после реакции: {manager.driver_post_shock}")
+                    print(f"  * Время реакции водителя: {manager.shock_duration_sec:.3f} с ({manager.shock_duration_ticks} тиков)")
                     print(
-                        f"  * Удар в ограждение: {has_barrier_hit} "
+                        f"  * Удар ТС-ТС: {has_side_hit} "
                         + (
-                            f"({manager.barrier_impact_type}, {manager.barrier_impact_speed:.2f} м/с, актер: {barrier_actor}, S_barrier: S{manager.sev_barrier_val})"
-                            if has_barrier_hit
+                            f"(Delta-V Ego: {manager.delta_v_ego:.2f} м/с, Target: {manager.delta_v_target:.2f} м/с, S_side: S{manager.sev_side_val})"
+                            if has_side_hit
                             else ""
                         )
                     )
-                    if ditch_actor != 'None':
+                    if subclass == SUBCLASS_A:
                         print(
-                            f"  * Перекрёстный вылет в кювет: {ditch_actor} "
-                            f"(Скорость: {dep_speed:.2f} м/с, Угол beta: {sideslip:.1f}°, Механизм: '{mechanism}', S_ditch: S{sev_ditch_val})"
+                            f"  * Удар в ограждение: {has_barrier_hit} "
+                            + (
+                                f"({manager.barrier_impact_type}, {manager.barrier_impact_speed:.2f} м/с, актер: {barrier_actor}, S_barrier: S{manager.sev_barrier_val})"
+                                if has_barrier_hit
+                                else ""
+                            )
                         )
-                else:
-                    print(
-                        f"  * Вылет в кювет: {ditch_actor} "
-                        + (
-                            f"(Скорость: {dep_speed:.2f} м/с, Угол beta: {sideslip:.1f}°, Механизм: '{mechanism}', S_ditch: S{sev_ditch_val})"
-                            if ditch_actor != 'None'
-                            else ""
+                        if ditch_actor != 'None':
+                            print(
+                                f"  * Перекрёстный вылет в кювет: {ditch_actor} "
+                                f"(Скорость: {dep_speed:.2f} м/с, Угол beta: {sideslip:.1f}°, Механизм: '{mechanism}', S_ditch: S{sev_ditch_val})"
+                            )
+                    else:
+                        print(
+                            f"  * Вылет в кювет: {ditch_actor} "
+                            + (
+                                f"(Скорость: {dep_speed:.2f} м/с, Угол beta: {sideslip:.1f}°, Механизм: '{mechanism}', S_ditch: S{sev_ditch_val})"
+                                if ditch_actor != 'None'
+                                else ""
+                            )
                         )
-                    )
-                print(f"  * Итоговая тяжесть прогона: >>> {severity} <<<")
-                print(f"  * Исход: {outcome}")
-                print("-" * 80)
+                    print(f"  * Итоговая тяжесть прогона: >>> {severity} <<<")
+                    print(f"  * Исход: {outcome}")
+                    print("-" * 80)
 
-                time.sleep(0.3)
+                    time.sleep(0.3)
 
-    print("\n" + "=" * 80)
-    print("КАМПАНИЯ СИМУЛЯЦИЙ ЗАВЕРШЕНА!")
-    print(f"Результаты записаны в: {output_csv_path}")
-    print("Для статистического анализа по правилу >10% ISO 26262-3 запустите:")
-    print(f"  python analyze_results.py --input {output_csv_path}")
-    print("=" * 80)
+        campaign_completed = True
+        print("\n" + "=" * 80)
+        print("КАМПАНИЯ СИМУЛЯЦИЙ ЗАВЕРШЕНА!")
+        print(f"Результаты записаны в: {output_csv_path}")
+        print("Для статистического анализа по правилу >10% ISO 26262-3 запустите:")
+        print(f"  python analyze_results.py --input {output_csv_path}")
+        print("=" * 80)
+    finally:
+        try:
+            simulator.destroy()
+        except Exception as e:
+            print(f"  [ПРЕДУПРЕЖДЕНИЕ] Не удалось корректно завершить CarlaSimulator: {e}")
+
+        if getattr(args, 'shutdown_carla', False):
+            if campaign_completed:
+                try:
+                    closed = shutdown_carla_server()
+                    if closed:
+                        print("  [OK] Сервер CARLA (CarlaUE4) выключен по флагу --shutdown-carla.")
+                    else:
+                        print("  [ИНФО] Флаг --shutdown-carla: активные процессы CarlaUE4 не найдены.")
+                except Exception as e:
+                    print(f"  [ПРЕДУПРЕЖДЕНИЕ] Не удалось выключить CARLA по флагу --shutdown-carla: {e}")
+            else:
+                print("  [ИНФО] Кампания завершена досрочно: --shutdown-carla пропущен, CARLA переводится на паузу.")
+                try:
+                    pause_world_synchronous(world, args.timestep)
+                    print("  [OK] CARLA поставлена на паузу (synchronous_mode=True, render ON).")
+                except Exception as e:
+                    print(f"  [ПРЕДУПРЕЖДЕНИЕ] Не удалось поставить CARLA на паузу: {e}")
+        else:
+            try:
+                pause_world_synchronous(world, args.timestep)
+                print("  [OK] CARLA поставлена на паузу (synchronous_mode=True, render ON) для снижения нагрузки GPU/CPU.")
+            except Exception as e:
+                print(f"  [ПРЕДУПРЕЖДЕНИЕ] Не удалось поставить CARLA на паузу: {e}")
 
 
 def main(argv: list[str] | None = None):

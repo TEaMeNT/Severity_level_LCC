@@ -9,7 +9,9 @@ from hara_lcc.simulation.campaign import (
     format_scenario_outcome,
     main,
     parse_run_ids,
+    pause_world_synchronous,
     run_campaign,
+    shutdown_carla_server,
 )
 from hara_lcc.simulation.manager import AutopilotManager
 from hara_lcc.simulation.physics import (
@@ -41,9 +43,11 @@ __all__ = [
     "format_scenario_outcome",
     "main",
     "parse_run_ids",
+    "pause_world_synchronous",
     "prepare_frame_logs_dir",
     "resolve_map_assets",
     "run_campaign",
+    "shutdown_carla_server",
     "spawn_shoulder_friction_trigger",
     "write_frame_log",
 ]
